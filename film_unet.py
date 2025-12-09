@@ -3,46 +3,59 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # ============================================================
-# FiLM Layer
+# 1. Depthwise Separable Convolution (경량화 핵심)
 # ============================================================
+class DSConv(nn.Module):
+    """
+    일반 Conv2d보다 파라미터 수와 연산량이 훨씬 적은 블록입니다.
+    MobileNet 등 모바일 모델에서 주로 사용합니다.
+    """
+    def __init__(self, in_ch, out_ch):
+        super().__init__()
+        # 1. Depthwise: 채널별로 따로따로 3x3 합성곱
+        self.depthwise = nn.Conv2d(in_ch, in_ch, 3, padding=1, groups=in_ch, bias=False)
+        # 2. Pointwise: 1x1 합성곱으로 채널 섞기
+        self.pointwise = nn.Conv2d(in_ch, out_ch, 1, bias=False)
+        
+        self.bn = nn.BatchNorm2d(out_ch) # 모바일 모델은 학습 안정성을 위해 BN 추천
+        self.act = nn.ReLU(inplace=True)
 
+    def forward(self, x):
+        x = self.depthwise(x)
+        x = self.pointwise(x)
+        x = self.bn(x)
+        return self.act(x)
+
+# U-Net용 이중 Conv 블록 (DSConv로 교체)
+def conv_block(in_ch, out_ch):
+    return nn.Sequential(
+        DSConv(in_ch, out_ch),
+        DSConv(out_ch, out_ch)
+    )
+
+# ============================================================
+# 2. FiLM Layer (가볍게 유지)
+# ============================================================
 class FiLM(nn.Module):
-    def __init__(self, channels, user_dim=4, hidden=32):
+    def __init__(self, channels, user_dim=4, hidden=16): # hidden도 32->16으로 축소
         super().__init__()
         self.fc1 = nn.Linear(user_dim, hidden)
         self.fc2 = nn.Linear(hidden, channels * 2)
 
     def forward(self, feat, user_vec):
-        # user_vec: (B, user_dim)
-        h = torch.relu(self.fc1(user_vec))   # (B, hidden)
-        gamma, beta = self.fc2(h).chunk(2, dim=1)  # (B, channels), (B, channels)
-
-        # reshape for broadcasting
-        gamma = gamma.unsqueeze(-1).unsqueeze(-1)  # (B, C, 1, 1)
-        beta = beta.unsqueeze(-1).unsqueeze(-1)    # (B, C, 1, 1)
-
+        h = torch.relu(self.fc1(user_vec))
+        gamma, beta = self.fc2(h).chunk(2, dim=1)
+        
+        gamma = gamma.unsqueeze(-1).unsqueeze(-1)
+        beta = beta.unsqueeze(-1).unsqueeze(-1)
+        
         return feat * gamma + beta
 
-
 # ============================================================
-# U-Net Basic Conv Block
+# 3. Mobile FiLM U-Net (전체 모델)
 # ============================================================
-
-def conv_block(in_ch, out_ch):
-    return nn.Sequential(
-        nn.Conv2d(in_ch, out_ch, 3, padding=1),
-        nn.ReLU(),
-        nn.Conv2d(out_ch, out_ch, 3, padding=1),
-        nn.ReLU(),
-    )
-
-
-# ============================================================
-# FiLM U-Net (MODEL)
-# ============================================================
-
 class FiLM_UNet(nn.Module):
-    def __init__(self, user_dim=4, base=32):
+    def __init__(self, user_dim=4, base=16): # ★ base를 32에서 16으로 줄임 (크기 대폭 감소)
         super().__init__()
 
         # Encoder
@@ -55,11 +68,13 @@ class FiLM_UNet(nn.Module):
         self.e3 = conv_block(base*2, base*4)
         self.p3 = nn.MaxPool2d(2)
 
-        # Bottleneck + FiLM
+        # Bottleneck
         self.bottleneck = conv_block(base*4, base*8)
-        self.film = FiLM(base*8, user_dim=user_dim)
+        self.film = FiLM(base*8, user_dim=user_dim, hidden=base) # FiLM도 base 크기에 맞춤
 
         # Decoder
+        # ConvTranspose2d는 무거우니 Upsample + Conv로 대체할 수도 있지만, 
+        # 일단 성능 유지를 위해 유지하되 채널은 줄어든 base를 따름
         self.up3 = nn.ConvTranspose2d(base*8, base*4, 2, stride=2)
         self.d3 = conv_block(base*8, base*4)
 
